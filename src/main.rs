@@ -1789,27 +1789,35 @@ fn io_workers(items: usize) -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items)
 }
 
-/// Give every file in `wt` whose content matches the snapshot its recorded mtime.
+fn set_mtime(p: &Path, to: SystemTime) -> bool {
+    let set = File::open(p).and_then(|f| f.set_modified(to));
+    if let Err(e) = &set {
+        eprintln!("cargo-pool: warning: cannot set the mtime of {}: {e}", p.display());
+    }
+    set.is_ok()
+}
+
+/// Give every file in `wt` whose content matches the snapshot its recorded mtime, and every
+/// other file the current time: a worktree's files can be older than a build that another
+/// worktree made in the slot, and cargo would take them for built.
 /// Returns (files matched, files in the worktree).
 fn backdate(wt: &Path, snap: &Snapshot) -> Result<(usize, usize)> {
     let files = worktree_files(wt)?;
+    let now = SystemTime::now();
     let backdate_one = |rel: &String, buf: &mut Vec<u8>| -> bool {
-        let Some(&(size, mtime, hash)) = snap.files.get(rel) else { return false };
         let p = wt.join(rel);
         let Ok(m) = fs::symlink_metadata(&p) else { return false };
-        if !m.is_file() || m.len() != size {
+        if !m.is_file() {
             return false;
         }
-        if modified_ns(&m) != mtime {
-            if hash_file_buf(&p, buf) != Some(hash) {
-                return false;
-            }
-            if let Err(e) = File::open(&p).and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_nanos(mtime))) {
-                eprintln!("cargo-pool: warning: cannot backdate {}: {e}", p.display());
-                return false;
-            }
+        if let Some(&(size, mtime, hash)) = snap.files.get(rel)
+            && m.len() == size
+            && (modified_ns(&m) == mtime || hash_file_buf(&p, buf) == Some(hash))
+        {
+            return modified_ns(&m) == mtime || set_mtime(&p, UNIX_EPOCH + Duration::from_nanos(mtime));
         }
-        true
+        set_mtime(&p, now);
+        false
     };
     let workers = if files.len() >= 64 { io_workers(files.len()) } else { 1 };
     let matched = if workers <= 1 {
@@ -1838,15 +1846,14 @@ fn backdate(wt: &Path, snap: &Snapshot) -> Result<(usize, usize)> {
         });
         matched.into_inner()
     };
-    // Same for directories whose entries are unchanged (setting a child's mtime doesn't
-    // touch its parent's, so the order doesn't matter).
+    // Same for directories, by their entries (setting a child's mtime doesn't touch its
+    // parent's, so the order doesn't matter).
     for (rel, &(mtime, listing)) in &snap.dirs {
         let p = wt.join(rel);
-        if mtime_ns(&p) != mtime
-            && dir_listing_hash(&p) == Some(listing)
-            && let Err(e) = File::open(&p).and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_nanos(mtime)))
-        {
-            eprintln!("cargo-pool: warning: cannot backdate {}: {e}", p.display());
+        match dir_listing_hash(&p) {
+            Some(l) if l != listing => _ = set_mtime(&p, now),
+            Some(_) if mtime_ns(&p) != mtime => _ = set_mtime(&p, UNIX_EPOCH + Duration::from_nanos(mtime)),
+            _ => {}
         }
     }
     // Refresh git's cached stat info so `git status` doesn't rehash everything.
@@ -4737,11 +4744,9 @@ fn wrapper_installed() -> bool {
 /// Make a warm slot's build state fit the worktree it was just given to.
 fn prepare_worktree(repo: &Repo, slot_dir: &Path, rustc_bin: Option<&OsString>) -> Result<()> {
     let started = Instant::now();
-    let (mut matched, mut total) = (0, 0);
-    if backdate_enabled(repo)
-        && let Some(snap) = valid_snapshot(slot_dir)
-    {
-        (matched, total) = backdate(&repo.workspace, &snap)?;
+    let snap = if backdate_enabled(repo) { valid_snapshot(slot_dir) } else { None };
+    let (matched, total) = backdate(&repo.workspace, snap.as_ref().unwrap_or(&Snapshot::default()))?;
+    if snap.is_some() {
         eprintln!(
             "cargo-pool: {matched} of {total} files are unchanged since the slot's last build; only the other {} count as edits",
             total - matched

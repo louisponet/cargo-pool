@@ -677,6 +677,39 @@ fn adopted_cargo_build_stays_fresh_in_another_worktree() {
 }
 
 #[test]
+fn a_worktree_that_gets_its_slot_back_does_not_run_another_worktrees_code() {
+    let f = Fixture::new();
+    let roots = &f.roots[..1];
+    let cargo = success(Command::new("rustup").args(["which", "cargo"]).output().unwrap());
+    let rustc = success(Command::new("rustup").args(["which", "rustc"]).output().unwrap());
+    for snapshot in [true, false] {
+        let run = |wt: &Path| {
+            f.pool(wt, roots, &["attach"]);
+            let out = success(
+                f.command(cargo.trim(), wt)
+                    .env("RUSTC", rustc.trim())
+                    .env("RUSTC_WRAPPER", "")
+                    .args(["run", "-q"])
+                    .output()
+                    .unwrap(),
+            );
+            if snapshot {
+                let target = fs::read_link(wt.join("target")).unwrap();
+                f.pool(wt, roots, &["snapshot-after-build", target.parent().unwrap().to_str().unwrap()]);
+            }
+            f.pool(wt, roots, &["detach"]);
+            out
+        };
+        let [a, b] = ["a", "b"].map(|name| {
+            let wt = f.worktree(&format!("{name}-{snapshot}"));
+            fs::write(wt.join("src/main.rs"), format!("fn main() {{ print!(\"{name}\") }}\n")).unwrap();
+            wt
+        });
+        assert_eq!([&a, &b, &a].map(|wt| run(wt)), ["a", "b", "a"], "snapshot: {snapshot}");
+    }
+}
+
+#[test]
 fn adoption_across_filesystems_preserves_artifacts_and_checks_capacity() {
     let mut f = Fixture::new();
     if !fs::metadata("/dev/shm").is_ok_and(|m| m.dev() != fs::metadata(&f.dir).unwrap().dev()) {
