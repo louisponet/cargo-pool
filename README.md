@@ -109,8 +109,10 @@ When the slot is attached to a new worktree, files and directories whose content
 the snapshot get their recorded mtime back. Cargo then sees exactly what it saw after the
 last build: only the files that actually differ count as changes. Copying exact
 (content, mtime) pairs inherits cargo's own correctness, including edits made during a
-build. A snapshot is only used if nothing has been compiled into the slot since it was
-taken; otherwise nothing is backdated and you get the normal rebuild. Disable it with
+build. Files that differ get the current time instead: a worktree that had a slot before can
+hold files older than the slot's last build, which cargo would take for built. A snapshot is
+only used if nothing has been compiled into the slot since it was taken; otherwise every file
+gets the current time and you get the normal rebuild. Disable it with
 `cargo-pool.backdate = false`.
 
 On attach, cargo-pool also resets build units whose recorded inputs are another checkout's
