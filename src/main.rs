@@ -3801,6 +3801,7 @@ fn seed_missing_profile(repo: &Repo, slot_dir: &Path, active: &str) -> Result<bo
             continue;
         }
         remove_saved_links(&tmp)?;
+        drop_linked_outputs(&tmp)?;
         for lock in cargo_locks(&tmp) {
             let _ = fs::remove_file(lock);
         }
@@ -4132,7 +4133,7 @@ fn attach_workspace(repo: &Repo, opts: &AttachOpts) -> Result<()> {
                             save_snapshot(&slot.dir, &take_snapshot(&repo.workspace, None)?)?;
                         }
                         if !slot.meta.seed_pending {
-                            prepare_worktree(repo, &slot.dir, opts.rustc_bin.as_ref())?;
+                            prepare_worktree(repo, &slot.dir, slot.meta.adoption.is_some(), opts.rustc_bin.as_ref())?;
                         }
                         slot.meta.lease.as_mut().unwrap().pending = false;
                         slot.meta.adoption = None;
@@ -4671,7 +4672,7 @@ fn lease_slot(repo: &Repo, seed: bool, wait_for_build: bool, rustc_bin: Option<&
     warn_path_dependent_config(repo);
     record(&slot.dir, Event::Attach { reused: pick.is_some(), ms: ms_since(started) });
     if !slot.meta.seed_pending {
-        prepare_worktree(repo, &slot.dir, rustc_bin)?;
+        prepare_worktree(repo, &slot.dir, adopting, rustc_bin)?;
     }
     slot.meta.lease.as_mut().unwrap().pending = false;
     slot.meta.adoption = None;
@@ -4741,9 +4742,31 @@ fn wrapper_installed() -> bool {
     cargo_config().is_ok_and(|c| fs::read_to_string(c).is_ok_and(|s| s.lines().any(is_our_wrapper_line)))
 }
 
-/// Make a warm slot's build state fit the worktree it was just given to.
-fn prepare_worktree(repo: &Repo, slot_dir: &Path, rustc_bin: Option<&OsString>) -> Result<()> {
+/// Delete the binaries and libraries that cargo linked from `deps/` into the profile dirs. They
+/// are the previous worktree's, so running one without a build would run its code. The next build
+/// links them again without compiling.
+fn drop_linked_outputs(target: &Path) -> Result<()> {
+    for profile in profile_dirs(target) {
+        for dir in [profile.join("examples"), profile] {
+            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if e.file_type()?.is_file() && !name.starts_with('.') && unit_hash(&name).is_none() {
+                    fs::remove_file(e.path())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Make a warm slot's build state fit the worktree it was just given to. `adopted` when the
+/// worktree brought that state itself.
+fn prepare_worktree(repo: &Repo, slot_dir: &Path, adopted: bool, rustc_bin: Option<&OsString>) -> Result<()> {
     let started = Instant::now();
+    if !adopted {
+        drop_linked_outputs(&slot_dir.join("target"))?;
+    }
     let snap = if backdate_enabled(repo) { valid_snapshot(slot_dir) } else { None };
     let (matched, total) = backdate(&repo.workspace, snap.as_ref().unwrap_or(&Snapshot::default()))?;
     if snap.is_some() {
@@ -4827,7 +4850,7 @@ fn seed_on_first_use(rustc_bin: &OsString) -> Result<()> {
         slot.save()?;
     }
     if seeded_from.is_some() {
-        prepare_worktree(&repo, slot_dir, Some(rustc_bin))?;
+        prepare_worktree(&repo, slot_dir, false, Some(rustc_bin))?;
     } else if let Err(e) = hydrate_slot(&repo, slot_dir, Some(rustc_bin)) {
         eprintln!("cargo-pool: warning: hydrating shared dependencies failed: {e:#}");
     }

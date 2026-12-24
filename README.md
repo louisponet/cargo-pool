@@ -115,7 +115,12 @@ only used if nothing has been compiled into the slot since it was taken; otherwi
 gets the current time and you get the normal rebuild. Disable it with
 `cargo-pool.backdate = false`.
 
-On attach, cargo-pool also resets build units whose recorded inputs are another checkout's
+On attach or on-demand profile seed, cargo-pool also deletes the binaries and libraries in the
+profile dirs, such as `target/release/<bin>`. They are the previous worktree's, and running one
+without a build would run its code. The next `cargo build` links them again from `deps/` without
+compiling.
+
+It also resets build units whose recorded inputs are another checkout's
 git metadata, e.g. `git_version!()` tracking `.git/worktrees/<other>/HEAD`. Those would
 otherwise stay fresh and keep embedding the other checkout's commit.
 
