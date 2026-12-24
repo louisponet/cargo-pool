@@ -202,7 +202,7 @@ fn seeds_from_another_directory_and_tracks_builds_there() {
         fs::create_dir_all(a.join("target").join(dir)).unwrap();
     }
     fs::write(a.join("target/debug/deps/example-0123"), "bin").unwrap();
-    fs::hard_link(a.join("target/debug/deps/example-0123"), a.join("target/debug/example")).unwrap();
+    fs::hard_link(a.join("target/debug/deps/example-0123"), a.join("target/debug/deps/copy-0123")).unwrap();
     fs::create_dir(a.join("target/.rustc_info.json")).unwrap();
     f.pool(&b, &f.roots[1..], &["attach"]);
     let target = fs::read_link(b.join("target")).unwrap();
@@ -214,7 +214,7 @@ fn seeds_from_another_directory_and_tracks_builds_there() {
     assert!(!target.join(triple).join("incremental").exists(), "nor under a target triple");
     assert!(target.join("wasm/debug/incremental").exists(), "a dir without fingerprints is copied whole");
     let ino = |p: &str| fs::metadata(target.join(p)).unwrap().ino();
-    assert_eq!(ino("debug/example"), ino("debug/deps/example-0123"), "hard links survive the copy");
+    assert_eq!(ino("debug/deps/copy-0123"), ino("debug/deps/example-0123"), "hard links survive the copy");
     let metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(target.parent().unwrap().join("slot.json")).unwrap()).unwrap();
     assert_eq!(metadata["seed_pending"], false);
@@ -707,6 +707,62 @@ fn a_worktree_that_gets_its_slot_back_does_not_run_another_worktrees_code() {
         });
         assert_eq!([&a, &b, &a].map(|wt| run(wt)), ["a", "b", "a"], "snapshot: {snapshot}");
     }
+}
+
+#[test]
+fn a_slot_taken_over_holds_no_binary_of_another_worktree() {
+    let f = Fixture::new();
+    let roots = &f.roots[..1];
+    let cargo = success(Command::new("rustup").args(["which", "cargo"]).output().unwrap());
+    let rustc = success(Command::new("rustup").args(["which", "rustc"]).output().unwrap());
+    fs::create_dir(f.repo.join("examples")).unwrap();
+    fs::write(f.repo.join("examples/demo.rs"), "fn main() {}\n").unwrap();
+    f.git(&f.repo, &["add", "examples"]);
+    f.git(&f.repo, &["commit", "-qm", "example"]);
+    let build = |wt: &Path, args: &[&str]| {
+        f.pool(wt, roots, &["attach"]);
+        let mut cargo = f.command(cargo.trim(), wt);
+        cargo.env("RUSTC", rustc.trim()).env("RUSTC_WRAPPER", "").args(args);
+        success(cargo.output().unwrap());
+    };
+    let (a, b) = (f.worktree("a"), f.worktree("b"));
+    build(&b, &["build", "--examples", "--bins"]);
+    f.pool(&b, roots, &["detach"]);
+    build(&a, &["check"]);
+    let binaries = ["target/debug/example", "target/debug/examples/demo"].map(|p| a.join(p));
+    assert_eq!(binaries.each_ref().map(|p| p.exists()), [false; 2]);
+    // Cargo puts back what it still has.
+    build(&a, &["build", "--examples", "--bins"]);
+    assert_eq!(binaries.each_ref().map(|p| p.exists()), [true; 2]);
+}
+
+#[test]
+fn profile_seeded_on_demand_holds_no_binary_of_another_worktree() {
+    let f = Fixture::new();
+    let roots = &f.roots[..1];
+    fs::create_dir(f.repo.join("examples")).unwrap();
+    fs::write(f.repo.join("examples/demo.rs"), "fn main() {}\n").unwrap();
+    f.git(&f.repo, &["add", "examples"]);
+    f.git(&f.repo, &["commit", "-qm", "example"]);
+    f.pool(&f.repo, roots, &["install-wrapper"]);
+    let (a, b) = (f.worktree("a"), f.worktree("b"));
+    let wait_snap = |wt: &Path| {
+        let slot = fs::read_link(wt.join("target")).unwrap().parent().unwrap().to_path_buf();
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(slot.join("snapshot.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    };
+    f.pool(&a, roots, &["attach", "--no-seed"]);
+    success(f.command("cargo", &a).env("CARGO_POOL_DIRS", &f.roots[0]).args(["build", "--release", "--examples", "--bins"]).output().unwrap());
+    wait_snap(&a);
+    f.pool(&b, roots, &["attach", "--no-seed"]);
+    success(f.command("cargo", &b).env("CARGO_POOL_DIRS", &f.roots[0]).args(["build", "--bins"]).output().unwrap());
+    wait_snap(&b);
+    let _ = fs::remove_file(b.join("target/.rustc_info.json"));
+    success(f.command("cargo", &b).env("CARGO_POOL_DIRS", &f.roots[0]).args(["check", "--release"]).output().unwrap());
+    assert!(b.join("target/release").is_dir(), "release profile should be seeded on demand");
+    assert!(b.join("target/debug/example").exists(), "worktree's own profile binaries stay intact");
+    let foreign = ["target/release/example", "target/release/examples/demo"].map(|p| b.join(p));
+    assert_eq!(foreign.each_ref().map(|p| p.exists()), [false; 2]);
 }
 
 #[test]
